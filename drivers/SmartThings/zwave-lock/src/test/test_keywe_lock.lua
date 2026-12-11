@@ -9,6 +9,7 @@ local DoorLock = (require "st.zwave.CommandClass.DoorLock")({ version = 1 })
 local Battery = (require "st.zwave.CommandClass.Battery")({ version = 1 })
 local Notification = (require "st.zwave.CommandClass.Notification")({ version = 3 })
 local UserCode = (require "st.zwave.CommandClass.UserCode")({ version = 1 })
+local lock_utils = require "lock_utils.constants".DRIVER_STATE
 
 test.disable_startup_messages()
 
@@ -44,6 +45,7 @@ test.set_test_init_function(test_init)
 
 local function added()
   test.socket.device_lifecycle:__queue_receive({ mock_device.id, "added" })
+  test.socket.capability:__expect_send( mock_device:generate_test_message("main", capabilities.lockCodes.migrated(true,  { visibility = { displayed = false } })))
 
   test.socket.zwave:__expect_send(
     DoorLock:OperationGet({}):build_test_tx(mock_device.id)
@@ -56,6 +58,7 @@ local function added()
   )
   test.socket.capability:__expect_send(mock_device:generate_test_message("main", capabilities.tamperAlert.tamper.clear()))
   test.wait_for_events()
+  assert(mock_device:get_field(lock_utils.SLGA_MIGRATED) == true, "Device should be marked as migrated")
 end
 
 test.register_coroutine_test(
@@ -93,5 +96,40 @@ test.register_coroutine_test(
     {
       min_api_version = 17
     })
+
+-- keywe-lock.can_handle currently routes migrated devices to the legacy handlers, so the
+-- subdriver's notification handler is exercised directly here.
+test.register_coroutine_test(
+  "Keywe: out-of-band NEW_USER_CODE_ADDED notification reaches user_code_event_handler",
+  function()
+    local cc = require "st.zwave.CommandClass"
+    local keywe_lock = require "keywe-lock"
+    local cmd = Notification:Report({
+      notification_type = Notification.notification_type.ACCESS_CONTROL,
+      event = Notification.event.access_control.NEW_USER_CODE_ADDED,
+      event_parameter = string.char(1),
+    })
+    test.socket.capability:__expect_send(
+      mock_device:generate_test_message("main",
+        capabilities.lockCredentials.credentials(
+          { { userIndex = 1, credentialIndex = 1, credentialType = "pin", credentialName = "Guest 1" } },
+          { visibility = { displayed = false } }
+        ))
+    )
+    test.socket.capability:__expect_send(
+      mock_device:generate_test_message("main",
+        capabilities.lockUsers.users(
+          { { userIndex = 1, userName = "Guest 1", userType = "guest" } },
+          { visibility = { displayed = false } }
+        ))
+    )
+    local driver = test.driver_wrapper.driver_under_test
+    local device = driver:get_device_info(mock_device.id)
+    keywe_lock.zwave_handlers[cc.NOTIFICATION][Notification.REPORT](driver, device, cmd)
+    test.wait_for_events()
+  end,
+  {
+    min_api_version = 17
+  })
 
 test.run_registered_tests()
